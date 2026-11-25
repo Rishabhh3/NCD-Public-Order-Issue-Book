@@ -526,6 +526,11 @@ class Burst:
         print("\n=== Outcomes ===")
         for k, v in sorted(outcome.items(), key=lambda kv: -kv[1]):
             print(f"  {k:32s} {v}")
+        firsts = [r for r in results if r["status"] == 201]
+        if firsts:
+            span = max(r["end"] for r in firsts) - min(r["start"] for r in firsts)
+            print(f"\n=== Hot row ===\n  {len(firsts)} applications accepted in {span:.2f}s "
+                  f"(~{len(firsts) / max(span, 1e-9):.0f} accepts/s on the Category IV row)")
         print(f"\n=== Latency (application requests) ===\n  p50 {pct(lat, 50):.0f} ms   p99 {pct(lat, 99):.0f} ms   "
               f"max {max(lat):.0f} ms   mean {statistics.mean(lat):.0f} ms")
         print("\n=== Final reconciliation ===")

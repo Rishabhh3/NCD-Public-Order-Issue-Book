@@ -1,0 +1,23 @@
+# Render blueprint: New > Blueprint, pick this repo. Set ADMIN_KEY when asked.
+services:
+  - type: web
+    name: ncd-order-book
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: ncd-db
+          property: connectionString
+      - key: ADMIN_KEY
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: DB_POOL_MAX
+        value: "15"
+databases:
+  - name: ncd-db
+    plan: free
+    databaseName: ncd
+    user: ncd
