@@ -9,6 +9,7 @@ from app.auth import Client, current_client
 from app.errors import ApiError, Decline
 from app.issue_state import parse_uuid
 from app import db
+from app.metrics import DECLINED
 from app.orders import Line, apply, load_application, withdraw
 
 router = APIRouter()
@@ -46,6 +47,7 @@ async def create_application(
     try:
         result, replay = await apply(client, iid, lines, idempotency_key)
     except Decline as d:
+        DECLINED.labels(str(iid), d.reason).inc()
         log.info("application declined", extra={
             "client_code": client.client_code, "issue_id": str(iid), "outcome": "declined", "reason": d.reason,
             "total_units": sum(l.units for l in lines)})
@@ -57,6 +59,7 @@ async def create_application(
         "application_id": result["application_id"], "sequence_no": result["sequence_no"],
         "total_units": result["total_units"]})
     if replay:
+        DECLINED.labels(str(iid), "idempotent_replay").inc()
         return JSONResponse(result, status_code=200, headers={"Idempotent-Replay": "true"})
     return result
 

@@ -2,9 +2,9 @@ import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
-from app import db, errors
+from app import db, errors, metrics
 from app.logging_setup import setup_logging
 from app.middleware import RequestContextMiddleware
 from app.routes import applications, clients, issues
@@ -22,7 +22,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="NCD Public Issue Order Book", lifespan=lifespan)
 errors.install(app)
-app.add_middleware(RequestContextMiddleware)
+app.add_middleware(RequestContextMiddleware, on_finish=metrics.observe_request)
 app.include_router(clients.router)
 app.include_router(issues.router)
 app.include_router(applications.router)
@@ -40,3 +40,8 @@ async def readyz():
     if await db.check():
         return {"status": "ready"}
     return JSONResponse({"status": "not_ready"}, status_code=503)
+
+
+@app.get("/metrics")
+async def prometheus_metrics():
+    return PlainTextResponse(await metrics.render(), media_type="text/plain; version=0.0.4")
