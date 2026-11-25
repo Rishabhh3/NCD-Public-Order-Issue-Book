@@ -243,6 +243,32 @@ class Burst:
         self.check("7b. withdraw after close is 409 issue_closed",
                    rc.status_code == 409 and rc.json().get("reason") == "issue_closed", f"got {rc.status_code}")
 
+    # -------------------------------------------------------------- PAN drill
+    async def pan_drill(self):
+        """Side issue with plenty of room, so only the PAN limit can stop them:
+        each shared PAN fires 20 parallel Rs 1 lakh applications from each of
+        its two client codes (40 per PAN). Exactly Rs 10 lakh must get in."""
+        issue = await self.create_issue(f"P-{self.tag}", 10_000_000, 10_000_000, 10_000_000, 10_000_000)
+        reqs = [(pan, code, n) for pan, codes in self.shared for code in codes for n in range(20)]
+        random.shuffle(reqs)
+
+        async def one(pan, code, n):
+            r = await self.http.post(f"/issues/{issue}/applications", headers=self.auth(code, f"pd-{code}-{n}"),
+                                     json={"lines": [{"series": "S3", "units": LAKH_UNITS}]})
+            return pan, r.status_code, r.json()
+
+        res = await self.gather_limited([one(*x) for x in reqs], self.args.concurrency)
+        per_pan = defaultdict(int)
+        for pan, status, data in res:
+            if status == 201:
+                per_pan[pan] += data["amount_paise"]
+        statuses = Counter(f"{st} {d.get('reason', '')}".strip() for _, st, d in res)
+        exact = all(per_pan[p] == PAN_LIMIT_PAISE for p, _ in self.shared)
+        self.check("5a. PAN limit across two client codes (side issue)",
+                   exact and not any(st >= 500 for _, st, _ in res),
+                   f"{len(self.shared)} PANs x 40 parallel Rs 1 lakh -> every PAN at exactly Rs 10 lakh: {exact}; {dict(statuses)}")
+        await self.admin_post(f"/issues/{issue}/close", {})
+
     # ----------------------------------------------------------------- burst
     def build_requests(self):
         """Each item: dict(code, key, lines, group, kind)."""
@@ -443,7 +469,7 @@ class Burst:
             pan_amount[self.pan_of[r["code"]]] += r["data"]["amount_paise"]
         shared_pans = {pan for pan, _ in self.shared}
         worst = max((pan_amount[p] for p in shared_pans), default=0)
-        self.check("5. PAN limit holds under concurrency",
+        self.check("5b. PAN limit holds during the burst",
                    all(v <= PAN_LIMIT_PAISE for v in pan_amount.values()),
                    f"highest shared-PAN total Rs {worst / 100:,.0f} (limit Rs {PAN_LIMIT_PAISE / 100:,.0f})")
 
@@ -526,6 +552,7 @@ class Burst:
             await self.wait_ready()
             await self.seed()
             await self.withdraw_drill()
+            await self.pan_drill()
             await self.run_burst()
         finally:
             await self.http.aclose()
