@@ -8,6 +8,7 @@ from app import db
 from app.auth import require_admin
 from app.errors import ApiError
 from app.issue_state import load_issue_state, parse_uuid
+from app.orders import close_issue
 
 router = APIRouter()
 
@@ -83,3 +84,12 @@ async def get_issue(issue_id: str):
     if state is None:
         raise ApiError(404, "issue_not_found")
     return state
+
+
+@router.post("/issues/{issue_id}/close", dependencies=[Depends(require_admin)])
+async def close(issue_id: str):
+    iid = parse_uuid(issue_id)
+    if iid is None or not await close_issue(iid):
+        raise ApiError(404, "issue_not_found")
+    async with db.pool().acquire() as conn:
+        return await load_issue_state(conn, iid)

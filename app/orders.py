@@ -248,3 +248,73 @@ async def apply(client: Client, issue_id: uuid.UUID, lines: list[Line], idem_key
         if original is None:  # cannot really happen: the row we collided with is committed
             raise
         return original, True
+
+
+async def withdraw(client: Client, app_id: uuid.UUID) -> dict:
+    """Give units back. Same lock order as apply (after the application row
+    itself): category -> series (sorted) -> PAN -> issue. The application
+    row lock makes it exactly-once: a second withdraw waits, then sees
+    status 'withdrawn'. Units are only returned for an application that is
+    'accepted', so available can never go above quota (the CHECK
+    accepted_units >= 0 would also stop it)."""
+    async with db.pool().acquire() as conn:
+        pre = await conn.fetchrow(
+            "SELECT a.client_code, i.status FROM applications a JOIN issues i ON i.id = a.issue_id WHERE a.id = $1",
+            app_id)
+    # Someone else's application looks exactly like a missing one.
+    if pre is None or pre["client_code"] != client.client_code:
+        raise ApiError(404, "application_not_found")
+    if pre["status"] != "open":
+        raise Decline("issue_closed", "the issue is closed; withdrawals are not allowed")
+
+    async def tx(conn: asyncpg.Connection) -> dict:
+        app = await conn.fetchrow("SELECT * FROM applications WHERE id = $1 FOR UPDATE", app_id)
+        if app is None or app["client_code"] != client.client_code:
+            raise ApiError(404, "application_not_found")
+        if app["status"] != "accepted":
+            raise Decline("already_withdrawn", "this application was already withdrawn")
+        lines = await conn.fetch(
+            "SELECT series_code, units FROM application_lines WHERE application_id = $1 ORDER BY series_code", app_id)
+        codes = [l["series_code"] for l in lines]
+        units = [l["units"] for l in lines]
+
+        await conn.execute(
+            "UPDATE issue_categories SET accepted_units = accepted_units - $3 WHERE issue_id = $1 AND code = $2",
+            app["issue_id"], app["category"], app["total_units"])
+        await conn.execute(
+            "SELECT 1 FROM issue_series WHERE issue_id = $1 AND code = ANY($2::text[]) ORDER BY code FOR UPDATE",
+            app["issue_id"], codes)
+        await conn.execute(
+            "UPDATE issue_series AS s SET accepted_units = s.accepted_units - v.units "
+            "FROM unnest($2::text[], $3::bigint[]) AS v(code, units) WHERE s.issue_id = $1 AND s.code = v.code",
+            app["issue_id"], codes, units)
+        if app["pan_counted_paise"] > 0:
+            await conn.execute(
+                "UPDATE pan_exposure SET open_amount_paise = open_amount_paise - $3 WHERE issue_id = $1 AND pan = $2",
+                app["issue_id"], app["pan"], app["pan_counted_paise"])
+        # Issue row last. FOR SHARE conflicts with close()'s UPDATE, so a
+        # withdraw either commits before close or sees the issue closed.
+        status = await conn.fetchval("SELECT status FROM issues WHERE id = $1 FOR SHARE", app["issue_id"])
+        if status != "open":
+            raise Decline("issue_closed", "the issue is closed; withdrawals are not allowed")
+        updated = await conn.fetchrow(
+            "UPDATE applications SET status = 'withdrawn', withdrawn_at = clock_timestamp() WHERE id = $1 RETURNING *",
+            app_id)
+        return application_body(updated, lines)
+
+    return await db.run_in_transaction(tx)
+
+
+async def close_issue(issue_id: uuid.UUID) -> bool:
+    """Close is a hard line. It updates the issue row, so it must wait for
+    every apply/withdraw that currently holds that row, and every apply or
+    withdraw that comes after it re-checks the status on that same row and
+    sees 'closed'. Once this returns, nothing more can commit.
+    Returns False if the issue does not exist. Closing twice is fine."""
+    async def tx(conn: asyncpg.Connection) -> bool:
+        await conn.execute(
+            "UPDATE issues SET status = 'closed', closed_at = clock_timestamp() WHERE id = $1 AND status = 'open'",
+            issue_id)
+        return await conn.fetchval("SELECT EXISTS (SELECT 1 FROM issues WHERE id = $1)", issue_id)
+
+    return await db.run_in_transaction(tx)

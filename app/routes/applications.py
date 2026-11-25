@@ -8,7 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.auth import Client, current_client
 from app.errors import ApiError, Decline
 from app.issue_state import parse_uuid
-from app.orders import Line, apply
+from app import db
+from app.orders import Line, apply, load_application, withdraw
 
 router = APIRouter()
 log = logging.getLogger("ncd.applications")
@@ -58,3 +59,31 @@ async def create_application(
     if replay:
         return JSONResponse(result, status_code=200, headers={"Idempotent-Replay": "true"})
     return result
+
+
+@router.post("/applications/{application_id}/withdraw")
+async def withdraw_application(application_id: str, client: Client = Depends(current_client)):
+    aid = parse_uuid(application_id)
+    if aid is None:
+        raise ApiError(404, "application_not_found")
+    try:
+        result = await withdraw(client, aid)
+    except ApiError as e:
+        log.info("withdraw refused", extra={"client_code": client.client_code, "outcome": "declined",
+                                            "reason": e.reason, "application_id": str(aid)})
+        raise
+    log.info("application withdrawn", extra={"client_code": client.client_code, "outcome": "withdrawn",
+                                              "application_id": str(aid), "issue_id": result["issue_id"],
+                                              "total_units": result["total_units"]})
+    return result
+
+
+@router.get("/applications/{application_id}")
+async def get_application(application_id: str, client: Client = Depends(current_client)):
+    aid = parse_uuid(application_id)
+    if aid is not None:
+        async with db.pool().acquire() as conn:
+            result = await load_application(conn, aid)
+        if result is not None and result["client_code"] == client.client_code:
+            return result
+    raise ApiError(404, "application_not_found")
