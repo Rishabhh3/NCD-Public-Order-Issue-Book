@@ -4,7 +4,11 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
-from app import db
+from app import db, errors
+from app.logging_setup import setup_logging
+from app.middleware import RequestContextMiddleware
+
+setup_logging()
 
 
 @asynccontextmanager
@@ -16,6 +20,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="NCD Public Issue Order Book", lifespan=lifespan)
+errors.install(app)
+app.add_middleware(RequestContextMiddleware)
 
 
 @app.get("/healthz")
