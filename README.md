@@ -52,7 +52,7 @@ Local result (everything, including the load generator, on one shared CPU core):
 409 series_exhausted 369     | 200 idempotent_replay 337 | 5xx: 0
 category IV quota 20000 accepted 20000 available 0 lines 20000 OK
 series S1 cap 4000 accepted 4000 (sold out mid-burst, category still open)
-p50 953 ms  p99 2892 ms   — all 15 checks PASS
+p50 953 ms  p99 2892 ms   — all 14 checks PASS
 ```
 
 ## API
