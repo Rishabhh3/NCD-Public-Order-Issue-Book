@@ -566,7 +566,7 @@ def parse():
     p.add_argument("--clients", type=int, default=20000, help="investors in the stampede")
     p.add_argument("--shared-pans", type=int, default=40, help="PANs with two client codes each")
     p.add_argument("--quota", type=int, default=20000, help="Category IV quota in units")
-    p.add_argument("--s1-cap", type=int, default=6000, help="S1 cap (small, so it sells out mid-burst)")
+    p.add_argument("--s1-cap", type=int, default=4000, help="S1 cap (small, so it sells out mid-burst)")
     p.add_argument("--retry-pct", type=float, default=10, help="percent of clients that send duplicates")
     p.add_argument("--close-at", type=float, default=0.7, help="close after this fraction of requests finish")
     p.add_argument("--concurrency", type=int, default=500, help="max open connections")
