@@ -7,7 +7,7 @@ from fastapi.responses import JSONResponse
 from app import db, errors
 from app.logging_setup import setup_logging
 from app.middleware import RequestContextMiddleware
-from app.routes import clients, issues
+from app.routes import applications, clients, issues
 
 setup_logging()
 
@@ -25,6 +25,7 @@ errors.install(app)
 app.add_middleware(RequestContextMiddleware)
 app.include_router(clients.router)
 app.include_router(issues.router)
+app.include_router(applications.router)
 
 
 @app.get("/healthz")
