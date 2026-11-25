@@ -34,7 +34,52 @@ import sys
 import time
 from collections import Counter, defaultdict
 
-import httpx
+import aiohttp
+
+
+class Resp:
+    def __init__(self, status, headers, body):
+        self.status_code, self.headers, self._body = status, headers, body
+
+    def json(self):
+        try:
+            return json.loads(self._body)
+        except ValueError:
+            return {}
+
+    @property
+    def text(self):
+        return self._body.decode(errors="replace")
+
+
+class Http:
+    """Tiny wrapper over aiohttp (much lighter on CPU than httpx under load)."""
+
+    def __init__(self, base, timeout, limit):
+        self.base, self.timeout, self.limit = base, timeout, limit
+        self.session = None  # created on first use, inside the event loop
+
+    async def request(self, method, path, json=None, headers=None):
+        if self.session is None:
+            self.session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=self.timeout),
+                connector=aiohttp.TCPConnector(limit=self.limit, ttl_dns_cache=300),
+            )
+        async with self.session.request(method, self.base + path, json=json, headers=headers) as r:
+            return Resp(r.status, r.headers, await r.read())
+
+    async def get(self, path, headers=None):
+        return await self.request("GET", path, headers=headers)
+
+    async def post(self, path, json=None, headers=None):
+        return await self.request("POST", path, json=json if json is not None else {}, headers=headers)
+
+    async def aclose(self):
+        if self.session is not None:
+            await self.session.close()
+
+
+NET_ERRORS = (aiohttp.ClientError, asyncio.TimeoutError)
 
 FACE = 100_000  # paise per unit
 LAKH_UNITS = 100  # Rs 1 lakh = 100 units
@@ -65,11 +110,7 @@ class Burst:
         self.admin = {"X-Admin-Key": args.admin_key}
         self.run = "".join(random.choices(string.ascii_uppercase, k=2))
         self.tag = secrets.token_hex(3)
-        self.http = httpx.AsyncClient(
-            base_url=self.base,
-            timeout=httpx.Timeout(args.timeout, pool=None),
-            limits=httpx.Limits(max_connections=args.concurrency, max_keepalive_connections=args.concurrency),
-        )
+        self.http = Http(self.base, args.timeout, args.concurrency)
         self.checks: list[tuple[str, bool, str]] = []
 
     def check(self, name, ok, detail=""):
@@ -88,7 +129,7 @@ class Burst:
                 if r.status_code == 200:
                     print("service is ready", flush=True)
                     return
-            except httpx.HTTPError:
+            except NET_ERRORS:
                 pass
             await asyncio.sleep(2)
         sys.exit("service never became ready")
@@ -121,7 +162,7 @@ class Burst:
                     r = await self.admin_post("/clients", {"client_code": code, "pan": pan, "category": "IV"})
                     if r.status_code in (200, 201):
                         return
-                except httpx.HTTPError:
+                except NET_ERRORS:
                     pass
                 await asyncio.sleep(0.5)
             raise RuntimeError(f"could not create client {code}")
@@ -139,7 +180,7 @@ class Burst:
                     if r.status_code == 200:
                         tokens[code] = r.json()["access_token"]
                         return
-                except httpx.HTTPError:
+                except NET_ERRORS:
                     pass
                 await asyncio.sleep(0.5)
             raise RuntimeError(f"could not get token for {code}")
@@ -226,9 +267,8 @@ class Burst:
         # 50 parallel requests with one key
         storm = self.clients[2][0]
         reqs = [r for r in reqs if r["code"] != storm]
-        for _ in range(50):
-            reqs.append({"code": storm, "key": f"storm-{self.tag}", "lines": [{"series": "S2", "units": 10}],
-                         "group": "storm", "kind": "storm"})
+        storm_reqs = [{"code": storm, "key": f"storm-{self.tag}", "lines": [{"series": "S2", "units": 10}],
+                       "group": "storm", "kind": "storm"} for _ in range(50)]
         # shared PANs: 20 parallel Rs 1 lakh applications from each code
         for pan, codes in self.shared:
             for code in codes:
@@ -242,7 +282,7 @@ class Burst:
                      "group": "spoof", "kind": "spoof",
                      "extra": {"client_code": victim, "pan": self.pan_of[victim], "category": "I"}})
         random.shuffle(reqs)
-        return reqs
+        return storm_reqs + reqs  # the 50-way same-key storm is sent first, while units remain
 
     async def run_burst(self):
         a = self.args
@@ -285,22 +325,21 @@ class Burst:
             close_info["status"] = r.status_code
             close_info["last_seq_at_close"] = r.json().get("last_sequence_no")
 
+        slots = asyncio.Semaphore(a.concurrency)
+
         async def one(req):
             nonlocal done
             body = {"lines": req["lines"], **req.get("extra", {})}
-            start = time.monotonic()
-            try:
-                r = await self.http.post(f"/issues/{issue}/applications", json=body,
-                                         headers=self.auth(req["code"], req["key"]))
-                status = r.status_code
+            async with slots:  # latency is measured from when the request is really sent
+                start = time.monotonic()
                 try:
-                    data = r.json()
-                except ValueError:
-                    data = {}
-                replay = r.headers.get("idempotent-replay") == "true"
-            except httpx.HTTPError as e:
-                status, data, replay = 0, {"reason": f"transport:{type(e).__name__}"}, False
-            end = time.monotonic()
+                    r = await self.http.post(f"/issues/{issue}/applications", json=body,
+                                             headers=self.auth(req["code"], req["key"]))
+                    status, data = r.status_code, r.json()
+                    replay = r.headers.get("idempotent-replay") == "true"
+                except NET_ERRORS as e:
+                    status, data, replay = 0, {"reason": f"transport:{type(e).__name__}"}, False
+                end = time.monotonic()
             results.append({**req, "status": status, "data": data, "replay": replay, "start": start, "end": end})
             done += 1
             if done == close_at and not close_started.is_set():
@@ -338,8 +377,11 @@ class Burst:
         lat = [(r["end"] - r["start"]) * 1000 for r in results]
 
         accepted = {}  # app_id -> result (from 201s and replays)
+        for r in results:  # replays first, then originals overwrite them (we want the 201's timing)
+            if r["status"] == 200 and "application_id" in r["data"]:
+                accepted[r["data"]["application_id"]] = r
         for r in results:
-            if r["status"] in (200, 201) and "application_id" in r["data"]:
+            if r["status"] == 201:
                 accepted[r["data"]["application_id"]] = r
         cat = {c["code"]: c for c in final["categories"]}
         ser = {s["code"]: s for s in final["series"]}
@@ -379,6 +421,7 @@ class Burst:
                 per_key[(r["code"], r["key"])].add(r["data"]["application_id"])
         storm_ids = {r["data"].get("application_id") for r in results if r["kind"] == "storm" and r["status"] in (200, 201)}
         storm_ok = len(storm_ids) == 1
+        storm_reasons = Counter(r["data"].get("reason", r["status"]) for r in results if r["kind"] == "storm")
         multi = [k for k, v in per_key.items() if len(v) > 1]
         conflict_ok = True
         conflict_detail = "no accepted key to probe"
@@ -392,7 +435,7 @@ class Burst:
             conflict_ok = all(x.status_code == 409 and rs == "idempotency_conflict" for x, rs in zip(replies, reasons))
             conflict_detail = f"same key + different body -> {Counter(reasons)}"
         self.check("4. idempotent retries move nothing", storm_ok and not multi and conflict_ok,
-                   f"50x same key -> {len(storm_ids)} application(s); keys with >1 application: {len(multi)}; {conflict_detail}")
+                   f"50x same key -> {len(storm_ids)} application(s) {dict(storm_reasons)}; keys with >1 application: {len(multi)}; {conflict_detail}")
 
         # 5. PAN limit across client codes
         pan_amount = defaultdict(int)
