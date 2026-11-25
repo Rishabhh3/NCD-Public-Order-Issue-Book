@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 from app import db, errors
 from app.logging_setup import setup_logging
 from app.middleware import RequestContextMiddleware
+from app.routes import clients
 
 setup_logging()
 
@@ -22,6 +23,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="NCD Public Issue Order Book", lifespan=lifespan)
 errors.install(app)
 app.add_middleware(RequestContextMiddleware)
+app.include_router(clients.router)
 
 
 @app.get("/healthz")
