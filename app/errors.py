@@ -1,6 +1,8 @@
 """Error shapes. Every non-2xx answer is JSON with a machine-readable "reason"."""
 import logging
 
+import asyncpg
+
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -42,7 +44,11 @@ def install(app: FastAPI) -> None:
         reason = {404: "not_found", 405: "method_not_allowed"}.get(exc.status_code, "error")
         return JSONResponse({"reason": reason}, status_code=exc.status_code)
 
-    @app.exception_handler(DatabaseUnavailable)
-    async def _db_down(_: Request, exc: DatabaseUnavailable):
-        log.error("database unavailable")
+    async def _db_down(_: Request, exc: Exception):
+        log.error("database unavailable", extra={"error": type(exc).__name__})
         return JSONResponse({"reason": "database_unavailable"}, status_code=503, headers={"Retry-After": "1"})
+
+    # Database unreachable (cold start, failover, killed): a clear 503, never a crash.
+    for exc_type in (DatabaseUnavailable, OSError, asyncpg.PostgresConnectionError,
+                     asyncpg.InterfaceError, asyncpg.CannotConnectNowError):
+        app.add_exception_handler(exc_type, _db_down)
