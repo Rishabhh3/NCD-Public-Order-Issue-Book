@@ -73,6 +73,7 @@ Money is integer paise, coupons are basis points.
 | `GET /healthz` | anyone | liveness, never touches the DB |
 | `GET /readyz` | anyone | runs `SELECT 1`; 503 if the DB is unreachable (fails closed) |
 | `GET /metrics` | anyone | Prometheus text |
+| `GET /logs` | admin | `?limit=N` (1-2000, default 200) → the recent JSON log lines of that one instance |
 
 Identity, PAN and category always come from the token and the client master.
 `client_code`, `pan` or `category` in an application body are ignored.
@@ -120,6 +121,16 @@ One JSON object per line on stdout: `ts, level, logger, msg, request_id`, plus
 for every application and withdraw. The request id is also returned as
 `X-Request-Id` (a safe incoming one is reused). No full PAN and no token is ever logged;
 responses show PANs masked as `ABCXXXX34F`.
+
+`GET /logs?limit=N` (admin key, N between 1 and 2000, default 200) returns
+`{"count", "lines"}`, the most recent lines oldest first, parsed back into
+objects — handy for reading live logs without platform access. The same
+formatter writes stdout and the buffer, so a line here is the line the platform
+shows, masking included. **The buffer is in memory and per instance:** a ring
+of the last 2000 lines inside one process. It starts empty on every restart or
+redeploy, and with more than one instance you only ever see the lines of the
+instance that happened to answer, never an aggregate. For anything beyond a
+quick look, read the platform's own logs.
 
 ## Deploy (Render)
 

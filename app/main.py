@@ -1,11 +1,12 @@
 import asyncio
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Query
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from app import db, errors, metrics
-from app.logging_setup import setup_logging
+from app.auth import require_admin
+from app.logging_setup import BUFFER_MAX, recent_logs, setup_logging
 from app.middleware import RequestContextMiddleware
 from app.routes import applications, clients, issues
 
@@ -40,6 +41,14 @@ async def readyz():
     if await db.check():
         return {"status": "ready"}
     return JSONResponse({"status": "not_ready"}, status_code=503)
+
+
+@app.get("/logs", dependencies=[Depends(require_admin)])
+async def logs(limit: int = Query(default=200, ge=1, le=BUFFER_MAX)):
+    # The last few thousand JSON lines this process wrote, newest last.
+    # In memory and per instance: it resets on restart (see README).
+    lines = recent_logs(limit)
+    return {"count": len(lines), "lines": lines}
 
 
 @app.get("/metrics")
