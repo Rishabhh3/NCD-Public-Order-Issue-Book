@@ -253,20 +253,34 @@ class Burst:
         random.shuffle(reqs)
 
         async def one(pan, code, n):
-            r = await self.http.post(f"/issues/{issue}/applications", headers=self.auth(code, f"pd-{code}-{n}"),
-                                     json={"lines": [{"series": "S3", "units": LAKH_UNITS}]})
-            return pan, r.status_code, r.json()
+            # A transport failure is the network, not an answer: retry it. The
+            # idempotency key is fixed, so the request is still decided once --
+            # either the lost attempt landed (we get the replay) or it never did.
+            key = f"pd-{code}-{n}"
+            last = None
+            for attempt in range(4):
+                try:
+                    r = await self.http.post(f"/issues/{issue}/applications", headers=self.auth(code, key),
+                                             json={"lines": [{"series": "S3", "units": LAKH_UNITS}]})
+                    return pan, r.status_code, r.json(), r.headers.get("idempotent-replay") == "true"
+                except NET_ERRORS as e:
+                    last = e
+                    await asyncio.sleep(0.5 * (attempt + 1))
+            return pan, 0, {"reason": f"transport:{type(last).__name__}"}, False
 
         res = await self.gather_limited([one(*x) for x in reqs], self.args.concurrency)
         per_pan = defaultdict(int)
-        for pan, status, data in res:
-            if status == 201:
+        for pan, status, data, replay in res:
+            # A replay here is our own retry: the first attempt was accepted.
+            if status == 201 or (status == 200 and replay):
                 per_pan[pan] += data["amount_paise"]
-        statuses = Counter(f"{st} {d.get('reason', '')}".strip() for _, st, d in res)
+        statuses = Counter(f"{st} {d.get('reason', '')}".strip() for _, st, d, _ in res)
+        lost = sum(1 for _, st, _, _ in res if st == 0)
         exact = all(per_pan[p] == PAN_LIMIT_PAISE for p, _ in self.shared)
         self.check("5a. PAN limit across two client codes (side issue)",
-                   exact and not any(st >= 500 for _, st, _ in res),
-                   f"{len(self.shared)} PANs x 40 parallel Rs 1 lakh -> every PAN at exactly Rs 10 lakh: {exact}; {dict(statuses)}")
+                   exact and not any(st >= 500 for _, st, _, _ in res),
+                   f"{len(self.shared)} PANs x 40 parallel Rs 1 lakh -> every PAN at exactly Rs 10 lakh: {exact}; "
+                   f"{dict(statuses)}" + (f"; {lost} request(s) lost to the network after 4 tries" if lost else ""))
         await self.admin_post(f"/issues/{issue}/close", {})
 
     # ----------------------------------------------------------------- burst
